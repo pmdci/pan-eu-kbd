@@ -1,6 +1,8 @@
 """Integration checks with a disposable home and no desktop or network access."""
 
+import hashlib
 import importlib.util
+import json
 import os
 import shutil
 from pathlib import Path
@@ -57,7 +59,7 @@ class Installation(unittest.TestCase):
         self.invoke("--install", "us", "-y")
         for code in ("uk", "us"):
             self.assertIn(f"Pan-European DOXdesk ({code.upper()})", self.registry.read_text())
-            rules = (self.xkb / f"eurokb_{code}.XCompose").read_bytes()
+            rules = (self.xkb / f"paneu_doxdesk_{code}.XCompose").read_bytes()
             self.assertEqual(self.compose.read_bytes().count(rules), 1)
         self.assertIn("No changes", self.invoke("--install", "uk", "us", "-y"))
         self.invoke("--remove", "us", "-y")
@@ -93,11 +95,11 @@ class Installation(unittest.TestCase):
         output = self.invoke("--install", "pmdci-uk", "-y")
         self.assertIn("PMDCI · Pan-European (UK)", output)
         self.assertIn("Pan-European PMDCI (UK)", self.registry.read_text())
-        self.assertTrue((self.xkb / "symbols/pmdci_uk").is_file())
+        self.assertTrue((self.xkb / "symbols/paneu_pmdci").is_file())
         self.assertNotIn("Pan-European (DOXdesk)", self.registry.read_text())
         pmdci = self.files()
         self.invoke("--install", "uk", "us", "-y")
-        for name in ("pmdci_uk", "eurokb_uk", "eurokb_us"):
+        for name in ("paneu_pmdci_uk", "paneu_doxdesk_uk", "paneu_doxdesk_us"):
             rules = (self.xkb / (name + ".XCompose")).read_bytes()
             self.assertEqual(self.compose.read_bytes().count(rules), 1)
         self.invoke("--remove", "uk", "us", "-y")
@@ -125,7 +127,7 @@ class Installation(unittest.TestCase):
         self.invoke("--install", "uk", "pmdci-uk", "-y")
         text = plasma.read_text()
         self.assertIn("DisplayNames=,EU,EU", text)
-        self.assertIn("LayoutList=gb,eurokb,pmdci", text)
+        self.assertIn("LayoutList=gb,paneu_doxdesk,paneu_pmdci", text)
         self.assertIn("VariantList=,uk,uk", text)
         plasma.write_text(text.replace(",EU,EU", ",EU,MY") + "[Other]\nSetting=custom\n")
         self.invoke("--remove", "uk", "-y")
@@ -157,22 +159,22 @@ class Installation(unittest.TestCase):
         plasma = self.config / "kxkbrc"
         self.assertIn("DisplayNames=,EU,EU,EU", plasma.read_text())
         self.invoke("--remove", "uk", "-y")
-        self.assertIn("LayoutList=gb,eurokb,pmdci", plasma.read_text())
+        self.assertIn("LayoutList=gb,paneu_doxdesk,paneu_pmdci", plasma.read_text())
         self.assertIn("VariantList=,us,uk", plasma.read_text())
-        wrapper = (self.xkb / "symbols/eurokb").read_text()
-        self.assertIn('include "eurokb_us(basic)"', wrapper)
-        self.assertNotIn("eurokb_uk", wrapper)
+        wrapper = (self.xkb / "symbols/paneu_doxdesk").read_text()
+        self.assertIn('xkb_symbols "us"', wrapper)
+        self.assertNotIn('xkb_symbols "uk"', wrapper)
         self.invoke("--uninstall", "-y")
         self.assertEqual(self.files(), {})
 
-    def gnome_sources(self, value=None):
+    def gnome_sources(self, value=None, key="sources"):
         import ast
         self.env["XDG_CURRENT_DESKTOP"] = "ubuntu:GNOME"
         schema = "org.gnome.desktop.input-sources"
         if value is not None:
-            subprocess.run(["gsettings", "set", schema, "sources", repr(value)],
+            subprocess.run(["gsettings", "set", schema, key, repr(value)],
                            env=self.env, check=True)
-        result = subprocess.check_output(["gsettings", "get", schema, "sources"],
+        result = subprocess.check_output(["gsettings", "get", schema, key],
                                          text=True, env=self.env)
         return ast.literal_eval(result.removeprefix("@a(ss) "))
 
@@ -186,13 +188,13 @@ class Installation(unittest.TestCase):
         self.assertEqual(self.gnome_sources(), original)
         self.assertFalse(self.xkb.exists())
         self.invoke(*install, "-y")
-        added = [("xkb", k) for k in ("eurokb+uk", "eurokb+us", "pmdci+uk")]
+        added = [("xkb", k) for k in ("paneu_doxdesk+uk", "paneu_doxdesk+us", "paneu_pmdci+uk")]
         self.assertEqual(self.gnome_sources(), original + added)
         self.assertIn("No changes", self.invoke(*install, "-y"))
         self.gnome_sources(original + added[1:])
         self.invoke("--install", "uk", "-y")
         self.assertEqual(self.gnome_sources(), original + added[1:] + added[:1])
-        self.gnome_sources([("xkb", "eurokb"), added[1], ("xkb", "fr")] + original)
+        self.gnome_sources([("xkb", "paneu_doxdesk"), added[1], ("xkb", "fr")] + original)
         self.invoke("--remove", "uk", "-y")
         self.assertEqual(self.gnome_sources(), [added[1], ("xkb", "fr")] + original)
         self.invoke("--uninstall", "-y")
@@ -202,7 +204,7 @@ class Installation(unittest.TestCase):
     def test_gnome_last_keyboard(self):
         self.gnome_sources([("xkb", "gb")])
         self.invoke("--install", "uk", "-y")
-        self.gnome_sources([("xkb", "eurokb+uk")])
+        self.gnome_sources([("xkb", "paneu_doxdesk+uk")])
         before = self.files()
         self.assertIn("last keyboard", self.invoke("--uninstall", "-y", success=False))
         self.assertEqual(self.files(), before)
@@ -211,9 +213,76 @@ class Installation(unittest.TestCase):
     def test_gnome_preserves_us_default_when_adding_uk(self):
         self.gnome_sources([("xkb", "gb")])
         self.invoke("--install", "us", "-y")
-        self.gnome_sources([("xkb", "eurokb")])
+        self.gnome_sources([("xkb", "paneu_doxdesk")])
         self.invoke("--install", "uk", "-y")
-        self.assertEqual(self.gnome_sources(), [("xkb", "eurokb+us"), ("xkb", "eurokb+uk")])
+        self.assertEqual(self.gnome_sources(), [("xkb", "paneu_doxdesk+us"), ("xkb", "paneu_doxdesk+uk")])
+
+    def legacy_install(self):
+        # Reproduce an installer-owned family, its two separate maps and a
+        # standalone PMDCI layout, with older content that Keep must preserve.
+        state = {"layouts": ["uk", "us", "pmdci-uk"], "files": {}, "grouped": True}
+        def owned(path, data):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            state["files"][path.name] = {"original": None, "sha256": hashlib.sha256(data).hexdigest()}
+
+        for family, author, regions in (("eurokb", "DOXdesk", ["uk", "us"]),
+                                         ("pmdci", "PMDCI", ["uk"])):
+            for region in regions:
+                name = family + "_" + region
+                folder = ROOT / "src" / (author + "_eurokb") / region.upper() / "Linux"
+                data = next((folder / "symbols").iterdir()).read_bytes()
+                owned(self.xkb / "symbols" / name, b"// old " + region.encode() + b"\n" + data)
+                owned(self.xkb / (name + ".XCompose"), (folder / "XCompose").read_bytes())
+            owned(self.xkb / "symbols" / family, b"// old family wrapper")
+        statefile = self.config / "pan-eu-kbd/state.json"
+        statefile.parent.mkdir()
+        statefile.write_text(json.dumps(state))
+        plasma = self.config / "kxkbrc"
+        plasma.write_text("[Layout]\nLayoutList=pmdci,gb,eurokb\nVariantList=uk,,us\n"
+                          "DisplayNames=MY,,US\nUse=true\n")
+        return plasma
+
+    def test_migrate_plasma_and_keep_sibling(self):
+        plasma = self.legacy_install()
+        self.invoke("--install", "uk", "-y")
+        self.assertIn("LayoutList=paneu_pmdci,gb,paneu_doxdesk\n", plasma.read_text())
+        self.assertIn("VariantList=uk,,us\nDisplayNames=MY,,US", plasma.read_text())
+        symbols = self.xkb / "symbols"
+        self.assertEqual({p.name for p in symbols.iterdir()}, {"paneu_doxdesk", "paneu_pmdci"})
+        self.assertIn("// old us", (symbols / "paneu_doxdesk").read_text())
+        self.assertNotIn("// old uk", (symbols / "paneu_doxdesk").read_text())
+        self.assertFalse((self.xkb / "eurokb_uk.XCompose").exists())
+        self.invoke("--remove", "uk", "-y")
+        self.assertIn('default partial alphanumeric_keys modifier_keys\nxkb_symbols "us"',
+                      (symbols / "paneu_doxdesk").read_text())
+        self.invoke("--uninstall", "-y")
+        self.assertIn("LayoutList=gb\n", plasma.read_text())
+        self.assertFalse(list(symbols.iterdir()))
+
+    def test_migration_conflicts(self):
+        self.legacy_install()
+        conflict = self.xkb / "symbols/paneu_doxdesk"
+        for path in (conflict, self.xkb / "symbols/eurokb"):
+            path.write_bytes(b"// personal layout")
+            before = self.files()
+            self.invoke("--install", "uk", "-y", success=False)
+            self.assertEqual(before, self.files())
+            path.unlink()
+
+    @unittest.skipUnless(HAS_GNOME, "requires GNOME settings and PyGObject")
+    def test_migrate_gnome(self):
+        self.legacy_install()
+        initial = [("xkb", "pmdci_uk"), ("ibus", "mozc-jp"), ("xkb", "eurokb+us")]
+        self.gnome_sources(initial)
+        self.gnome_sources(initial[::-1], "mru-sources")
+        output = self.invoke("--install", "us", "--dry-run")
+        self.assertIn("GNOME may use the system keyboard", output)
+        self.assertEqual(self.gnome_sources(), initial)
+        self.invoke("--install", "us", "-y")
+        expected = [("xkb", "paneu_pmdci+uk"), initial[1], ("xkb", "paneu_doxdesk+us")]
+        self.assertEqual(self.gnome_sources(), expected)
+        self.assertEqual(self.gnome_sources(key="mru-sources"), expected[::-1])
 
     def test_conflicts(self):
         self.compose.symlink_to(self.home / "other")
@@ -230,7 +299,7 @@ class Installation(unittest.TestCase):
     def test_pipe(self):
         # Substitute a local archive for GitHub. Bash reads the launcher on stdin.
         with ZipFile(self.home / "main.zip", "w") as archive:
-            for name in ["tools/install_linux.py", "src/DOXdesk_eurokb/UK/Linux/symbols/eurokb_uk",
+            for name in ["tools/install_linux.py", "src/DOXdesk_eurokb/UK/Linux/symbols/paneu_doxdesk_uk",
                          "src/DOXdesk_eurokb/UK/Linux/XCompose"]:
                 archive.write(ROOT / name, "pan-eu-kbd-main/" + name)
         curl = self.home / "curl"

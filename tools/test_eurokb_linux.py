@@ -3,6 +3,9 @@
 import argparse
 import ast
 import ctypes as c
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
@@ -93,9 +96,10 @@ def pmdci_reference():
     return layout, scans
 
 
-def check(name, reference, ctx, compose):
+def check(name, reference, ctx, compose, *, installed=False):
     layout, scans = reference
-    names = (S * 5)(None, b"pc105", name.encode(), None, None)
+    family, variant = name.rsplit("_", 1) if installed else (name, "")
+    names = (S * 5)(None, b"pc105", family.encode(), variant.encode(), None)
     state = require(new_state(require(new_keymap(ctx, names, 0))))
     strokes, starters = {}, {}
     for mod in range(4):
@@ -127,7 +131,7 @@ def check(name, reference, ctx, compose):
                 utf8(compose, buf, len(buf))
                 assert buf.value.decode() == expected, (dead, key, mod, expected, buf.value)
                 count += 1
-    if name == "pmdci_uk":
+    if name == "paneu_pmdci_uk":
         assert count == 2003 and len(starters) == 87
         # macOS emits the prefix and ordinary key separately for unmatched
         # sequences. Linux Compose needs explicit rules to retain both.
@@ -158,9 +162,25 @@ if __name__ == "__main__":
         require(append_path(context, bytes(path)))
         rules += f'include "{path}/XCompose"\n'.encode()
     table = require(new_table(context, rules, len(rules), b"en_US.UTF-8", 1, 0))
-    check("pmdci_uk", pmdci_reference(), context, require(new_compose(table, 0)))
+    layouts = {"paneu_pmdci_uk": pmdci_reference()}
     if args.archive:
         with ZipFile(args.archive) as source:
             for variant in ("uk", "us"):
-                check("eurokb_" + variant, doxdesk_reference(source, variant),
-                      context, require(new_compose(table, 0)))
+                layouts["paneu_doxdesk_" + variant] = doxdesk_reference(source, variant)
+    for name, reference in layouts.items():
+        check(name, reference, context, require(new_compose(table, 0)))
+
+    # Exercise the actual installed family files, including the non-default US map.
+    with tempfile.TemporaryDirectory() as home:
+        config = Path(home) / ".config"
+        os.environ.update(HOME=home, XDG_CONFIG_HOME=str(config), XDG_CURRENT_DESKTOP="",
+                          GSETTINGS_BACKEND="keyfile")
+        os.environ.pop("XCOMPOSEFILE", None)
+        subprocess.run(["bash", str(ROOT.parent / "install.sh"), "--install", "uk", "us",
+                        "pmdci-uk", "-y"], check=True, stdout=subprocess.DEVNULL)
+        context = require(new_context(0))
+        rules = (Path(home) / ".XCompose").read_bytes()
+        table = require(new_table(context, rules, len(rules), b"en_US.UTF-8", 1, 0))
+        print("Installed families:")
+        for name, reference in layouts.items():
+            check(name, reference, context, require(new_compose(table, 0)), installed=True)

@@ -63,22 +63,23 @@ class Layout:
 # Only offer layouts with a complete Linux port.
 LAYOUTS = {
     "uk": Layout(
-        "eurokb_uk", "DOXdesk", "EU",
+        "paneu_doxdesk_uk", "DOXdesk", "EU",
         'British ISO · Postfix accents (letter first)',
         "DOXdesk_eurokb/UK",
     ),
     "us": Layout(
-        "eurokb_us", "DOXdesk", "EU",
+        "paneu_doxdesk_us", "DOXdesk", "EU",
         "US ANSI · Postfix accents (letter first)",
         "DOXdesk_eurokb/US",
     ),
     "pmdci-uk": Layout(
-        "pmdci_uk", "PMDCI", "EU",
+        "paneu_pmdci_uk", "PMDCI", "EU",
         "British ISO · Postfix and prefix accents, plus additional symbols",
         "PMDCI_eurokb/UK",
         ("Postfix  AltGr+A then ] → á", "Prefix  ' then a → á"),
     ),
 }
+OLD_NAMES = {"uk": "eurokb_uk", "us": "eurokb_us", "pmdci-uk": "pmdci_uk"}
 HOME = Path.home()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
 PLASMA = CONFIG / "kxkbrc"
@@ -122,12 +123,23 @@ def write(path, data):
             name.unlink(missing_ok=True)
 
 
-def symbols(code):
-    return XKB / "symbols" / LAYOUTS[code].name
+def migrating(state):
+    return bool(state["layouts"]) and not state.get("combined")
 
 
-def fragment(code):
-    return XKB / (LAYOUTS[code].name + ".XCompose")
+def layout_ids(state):
+    """Recognise explicit variants, family defaults and old standalone layouts."""
+    ids = {}
+    for code in state["layouts"]:
+        layout = LAYOUTS[code]
+        ids[layout.family, layout.variant] = code
+        ids.setdefault((layout.family, ""), code)
+        if migrating(state):
+            name = OLD_NAMES[code]
+            family, variant = name.rsplit("_", 1)
+            ids[name, ""] = ids[family, variant] = code
+            ids.setdefault((family, ""), code)
+    return ids
 
 
 def families(codes):
@@ -138,17 +150,28 @@ def families(codes):
     return groups
 
 
-def family_symbols(layouts):
-    # XKB requires a default. Prefer UK when present, otherwise use US.
-    sections = []
-    for layout in layouts:
-        sections.append(f'''partial alphanumeric_keys modifier_keys
-xkb_symbols "{layout.variant}" {{
-    include "{layout.name}(basic)"
-    name[Group1] = "{layout.title}";
-}};
-''')
-    return ("default " + "\n".join(sections)).encode()
+# Keep the sources separable so updating one variant never updates its sibling.
+SEPARATOR = b"\n// --- pan-eu-kbd variant ---\n"
+HEADER = b'default partial alphanumeric_keys modifier_keys\nxkb_symbols "basic"'
+
+
+def section_header(layout, default):
+    prefix = b"default " if default else b""
+    return prefix + b'partial alphanumeric_keys modifier_keys\nxkb_symbols "' + layout.variant.encode() + b'"'
+
+
+def family_symbols(layouts, data):
+    return SEPARATOR.join(data[layout.name].replace(HEADER, section_header(layout, i == 0), 1)
+                          for i, layout in enumerate(layouts))
+
+
+def installed_symbols(layout):
+    combined = read(XKB / "symbols" / layout.family) or b""
+    for i, section in enumerate(combined.split(SEPARATOR)):
+        header = section_header(layout, i == 0)
+        if header in section:
+            return section.replace(header, HEADER, 1)
+    raise ValueError(f"Missing installed variant: {layout.name}")
 
 
 def registry_entry(layouts):
@@ -178,8 +201,8 @@ def legacy_uk():
     # The first manual UK installation used an include-only file and a GTK link.
     # Recognise only the exact original files, never arbitrary user mappings.
     expected = {
-        symbols("uk"): "ced1cbfc435f61ed03a6950108d742e808cda397707495b451abf7a8342842bd",
-        fragment("uk"): "a97380241f28ddd564708e4a1e58075c82c101c52abbeff6d0ffabfea9c9bdbf",
+        XKB / "symbols/eurokb_uk": "ced1cbfc435f61ed03a6950108d742e808cda397707495b451abf7a8342842bd",
+        XKB / "eurokb_uk.XCompose": "a97380241f28ddd564708e4a1e58075c82c101c52abbeff6d0ffabfea9c9bdbf",
         REGISTRY: "bbc51b4619194096b2fa58215e00443a7121408ec577ba175c9ed4abd10ef678",
         HOME / ".XCompose": "2f3c6f6d9b17e18bfb541f8814adad072aa968e51cbb8ddbd5260a1b693460e7",
     }
@@ -229,21 +252,25 @@ def load():
     return {"layouts": []}
 
 
-def layout_files(code, packaged):
-    if packaged:
-        source = ROOT / "src" / LAYOUTS[code].directory / "Linux"
-        data = (source / "symbols" / LAYOUTS[code].name).read_bytes()
+def layout_files(code, state=None):
+    layout = LAYOUTS[code]
+    if state is None:
+        source = ROOT / "src" / layout.directory / "Linux"
+        data = (source / "symbols" / layout.name).read_bytes()
         rules = (source / "XCompose").read_bytes()
+    elif migrating(state):
+        data = read(XKB / "symbols" / OLD_NAMES[code])
+        rules = read(XKB / (OLD_NAMES[code] + ".XCompose"))
     else:
-        data, rules = read(symbols(code)), read(fragment(code))
-    if not data or not rules or b'xkb_symbols "basic"' not in data or not rules.endswith(b"\n"):
+        data = installed_symbols(layout)
+        rules = read(XKB / (layout.name + ".XCompose"))
+    if not data or not rules or data.count(HEADER) != 1 or SEPARATOR in data or not rules.endswith(b"\n"):
         raise ValueError(f"Incomplete layout files for {code}")
     return data, rules
 
 
-def available_updates(installed):
-    return {code for code in installed
-            if layout_files(code, False) != layout_files(code, True)}
+def available_updates(installed, state):
+    return {code for code in installed if layout_files(code, state) != layout_files(code)}
 
 
 def plasma_default():
@@ -267,7 +294,6 @@ def configure_plasma(state, selected, saved, changes):
     old = set(state["layouts"])
     added = [LAYOUTS[k] for k in selected if k not in old]
     removed = old.difference(selected)
-    migrating = old and not state.get("grouped")
     before = read(PLASMA)
     if previous:
         saved["plasma"] = previous
@@ -277,7 +303,7 @@ def configure_plasma(state, selected, saved, changes):
             original = previous["original"]
             changes[PLASMA] = (before, original.encode() if original is not None else None, False)
             return
-    if not added and not removed and not migrating:
+    if not added and not removed and not migrating(state):
         return
     text = (before or b"").decode()
     match = re.search(r"(?ms)^\[Layout\]\n(.*?)(?=^\[|\Z)", text)
@@ -295,18 +321,15 @@ def configure_plasma(state, selected, saved, changes):
     labels = fields.get("DisplayNames", "").split(",")
     variants = variants.split(",")
     rows = []
-    managed = {LAYOUTS[k].name: k for k in old}
-    defaults = {family: group[0].name for family, group in families(state["layouts"]).items()}
+    ids = layout_ids(state)
     old_labels = {"uk": "EU", "us": "US", "pmdci-uk": "PM"}
     for name, variant, label in zip(names, variants + [""] * len(names), labels + [""] * len(names)):
-        code = managed.get(name) or managed.get(f"{name}_{variant}")
-        if not variant and name in defaults:
-            code = managed[defaults[name]]
+        code = ids.get((name, variant))
         if code in removed:
             continue
         if code:
             layout = LAYOUTS[code]
-            if name == layout.name and label in ("", old_labels[code]):
+            if name == OLD_NAMES[code] and label in ("", old_labels[code]):
                 label = layout.short
             name, variant = layout.family, layout.variant
         rows.append((name, variant, label))
@@ -339,30 +362,30 @@ def configure_plasma(state, selected, saved, changes):
     if before != after:
         changes[PLASMA] = (before, after, False)
         # Exact restoration is safe only while Plasma's file is unmodified.
-        managed = {layout.name for layout in LAYOUTS.values()} | set(families(LAYOUTS))
+        managed = {name for name, _ in ids} | set(families(LAYOUTS))
         if (previous and previous["sha256"] == digest(before or b"")) or (
                 not previous and managed.isdisjoint(names)):
             original = previous["original"] if previous else (before.decode() if before is not None else None)
             saved["plasma"] = {"original": original, "sha256": digest(after)}
 
 
-def plan_gnome(old, selected, install):
-    """Update only the current GNOME session. Keep manual input source choices."""
-    if set(old) == set(selected) and not install:
-        return None
-    if "GNOME" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
+def plan_gnome(state, selected, install):
+    """Migrate existing sources on either desktop, add new ones only on GNOME."""
+    old = state["layouts"]
+    active = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    if not migrating(state) and (not active or (set(old) == set(selected) and not install)):
         return None
     try:
         from gi.repository import Gio, GLib
     except ImportError:
+        if active and migrating(state):
+            raise ValueError("GNOME migration requires Python GObject bindings (PyGObject).")
         return None
     schemas = Gio.SettingsSchemaSource.get_default()
     schema = schemas and schemas.lookup("org.gnome.desktop.input-sources", True)
     if not schema:
         return None
     settings = Gio.Settings.new_full(schema, None, None)
-    if not settings.is_writable("sources"):
-        return None
     before = settings.get_value("sources")
     sources = before.unpack()
     if not sources:
@@ -374,21 +397,21 @@ def plan_gnome(old, selected, install):
         layout = LAYOUTS[code]
         return ("xkb", f"{layout.family}+{layout.variant}")
 
-    # Resolve an existing family default before adding or removing variants.
-    known = {source(code): code for code in old}
-    for code in old:
-        layout = LAYOUTS[code]
-        known[("xkb", layout.name)] = code
-        known.setdefault(("xkb", layout.family), code)
-    rows = []
-    for row in sources:
-        code = known.get(row)
-        if code is None:
-            rows.append(row)
-        elif code in selected and source(code) not in rows:
-            rows.append(source(code))
+    known = {("xkb", name + ("+" + variant if variant else "")): code
+             for (name, variant), code in layout_ids(state).items()}
+    def translated(entries):
+        rows = []
+        for row in entries:
+            code = known.get(row)
+            if code is None:
+                rows.append(row)
+            elif code in selected and source(code) not in rows:
+                rows.append(source(code))
+        return rows
+
+    rows = translated(sources)
     for code in selected:
-        if code not in old or code in install:
+        if active and (code not in old or code in install):
             entry = source(code)
             if entry not in rows:
                 rows.append(entry)
@@ -396,13 +419,23 @@ def plan_gnome(old, selected, install):
         raise ValueError("Add another input source in GNOME Settings before removing the last keyboard.")
     if rows == sources:
         return None
+    if not settings.is_writable("sources"):
+        if migrating(state):
+            raise ValueError("GNOME input sources are locked. Cannot migrate the layout names.")
+        return None
 
     def activate():
         if settings.get_value("sources") != before:
             raise ValueError("GNOME input sources changed. Run the installer again.")
         target = GLib.Variant("a(ss)", rows)
+        settings.delay()
+        if migrating(state) and settings.is_writable("mru-sources"):
+            recent = settings.get_value("mru-sources").unpack()
+            if translated(recent) != recent:
+                settings.set_value("mru-sources", GLib.Variant("a(ss)", translated(recent)))
         if not settings.set_value("sources", target):
             raise ValueError("Could not update GNOME input sources.")
+        settings.apply()
         Gio.Settings.sync()
         if settings.get_value("sources") != target:
             raise ValueError("GNOME did not save the requested input sources.")
@@ -412,7 +445,7 @@ def plan_gnome(old, selected, install):
 
 def plan(state, selected, updates):
     old = state["layouts"]
-    if set(selected) == set(old) and not updates and (not old or state.get("grouped")):
+    if set(selected) == set(old) and not updates and not migrating(state):
         return {}
     legacy = state.get("legacy", False)
     active = CONFIG / "XCompose"
@@ -433,13 +466,13 @@ def plan(state, selected, updates):
         raise ValueError("The active Compose path has changed. Check " + str(STATE))
 
     changes = {}
-    saved = {"grouped": True, "layouts": selected, "compose": str(active), "files": {}}
+    saved = {"combined": True, "layouts": selected, "compose": str(active), "files": {}}
     previous = state.get("files", {})
 
     def prepare(key, path, content, owned=False):
         link = legacy and path == GTK
         current = None if link else read(path)
-        if legacy and (path in shared.values() or path in (fragment("uk"), symbols("uk"))):
+        if legacy and (path in shared.values() or path in (XKB / "eurokb_uk.XCompose", XKB / "symbols/eurokb_uk")):
             base = None
         elif key in previous:
             record = previous[key]
@@ -464,27 +497,36 @@ def plan(state, selected, updates):
             changes[path] = (current, target, link)
 
     fragments = []
-    for code in LAYOUTS:
-        if code not in old and code not in selected:
-            continue
-        name = LAYOUTS[code].name
-        data = rules = None
+    data = {}
+    for code, layout in LAYOUTS.items():
+        name = layout.name
+        key = name + ".XCompose"
+        rules = None
         if code in selected:
-            data, rules = layout_files(code, packaged=code not in old or code in updates)
+            keep = code in old and code not in updates
+            data[name], rules = layout_files(code, state if keep else None)
             fragments.append(rules)
-        prepare(name, symbols(code), data, owned=True)
-        prepare(name + ".XCompose", fragment(code), rules, owned=True)
+        if rules or key in previous:
+            prepare(key, XKB / key, rules, owned=True)
 
     groups = families(selected)
     for family in families(LAYOUTS):
         if family in groups or family in previous:
-            wrapper = family_symbols(groups[family]) if family in groups else None
-            prepare(family, XKB / "symbols" / family, wrapper, owned=True)
+            content = family_symbols(groups[family], data) if family in groups else None
+            prepare(family, XKB / "symbols" / family, content, owned=True)
 
     merged = b"\n".join(fragments)
     for key, path in shared.items():
         prepare(key, path, merged if selected else None)
     configure_plasma(state, selected, saved, changes)
+    if migrating(state):
+        for code in old:
+            name = OLD_NAMES[code]
+            prepare(name, XKB / "symbols" / name, None, owned=True)
+            prepare(name + ".XCompose", XKB / (name + ".XCompose"), None, owned=True)
+        for family in ("eurokb", "pmdci"):
+            if family in previous:
+                prepare(family, XKB / "symbols" / family, None, owned=True)
     before = read(STATE)
     after = (json.dumps(saved, indent=2) + "\n").encode() if selected else None
     if before != after:
@@ -535,7 +577,7 @@ def credits(width):
 def menu(terminal, output, state):
     installed = state["layouts"]
     # Compare against the local package once, before entering terminal mode.
-    available = available_updates(installed)
+    available = available_updates(installed, state)
     updates = set()
     colour = not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
     keys = list(LAYOUTS)
@@ -627,7 +669,7 @@ def main():
     old = state["layouts"]
     updates = set()
     if args.install:
-        updates = available_updates(set(old).intersection(args.install))
+        updates = available_updates(set(old).intersection(args.install), state)
         selected = [k for k in LAYOUTS if k in old or k in args.install]
     elif args.remove:
         selected = [k for k in old if k not in args.remove]
@@ -641,16 +683,19 @@ def main():
         selected, updates = result
 
     changes = plan(state, selected, updates)
-    activate = plan_gnome(old, selected, args.install or updates)
+    activate = plan_gnome(state, selected, args.install or updates)
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "unknown")
     print(f"\n{TITLE} · Linux · {desktop} · Current user\n")
-    if old and selected and not state.get("grouped"):
-        print("Group installed layouts by author in keyboard settings.")
+    migration = bool(selected) and migrating(state)
+    if migration:
+        print("Migrate installed layouts to the new Pan-European identifiers.")
+        if "GNOME" in desktop.upper():
+            print("GNOME may use the system keyboard until you sign out and back in.")
     for key, layout in LAYOUTS.items():
         action = action_for(key, old, selected, updates)
         if not action:
             continue
-        print(f"  {action:8} {layout.author} · {layout.menu_title} ({layout.name})")
+        print(f"  {action:8} {layout.author} · {layout.menu_title} [{layout.family}({layout.variant})]")
     if not changes and not activate:
         print("No changes needed.")
         return
@@ -682,7 +727,10 @@ def main():
         print("KDE Plasma keyboard settings updated.")
     if activate:
         print("GNOME input sources updated.")
-    print("You may need to sign out and back in for changes to take effect.")
+    if migration:
+        print("Sign out and back in to load the renamed layouts.")
+    else:
+        print("You may need to sign out and back in for changes to take effect.")
     if selected:
         print("If a layout is missing, enable it in your desktop’s keyboard settings.")
     print()
