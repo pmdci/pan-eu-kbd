@@ -50,7 +50,7 @@ bash install.sh
 
 If a layout is missing, sign out and back in, then check your desktop’s keyboard settings. Look for **Pan-European (DOXdesk)** or **Pan-European (PMDCI)**.
 
-The installer also updates KDE Plasma’s keyboard switcher when available. All layouts use **EU** by default. Edit the abbreviation in **System Settings → Keyboard → Layouts** to customise it.
+The installer adds layouts to the keyboard switcher in KDE Plasma and to Input Sources in an active GNOME session when available. In GNOME, look under **Other**. In Plasma, you can customise the **EU** indicator in **System Settings → Keyboard → Layouts**.
 
 ## Credits and licensing
 

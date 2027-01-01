@@ -1,5 +1,6 @@
 """Integration checks with a disposable home and no desktop or network access."""
 
+import importlib.util
 import os
 import shutil
 from pathlib import Path
@@ -10,6 +11,9 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "install.sh"
+HAS_GNOME = (shutil.which("gsettings") and importlib.util.find_spec("gi") and
+             "org.gnome.desktop.input-sources" in subprocess.check_output(
+                 ["gsettings", "list-schemas"], text=True).splitlines())
 
 
 class Installation(unittest.TestCase):
@@ -24,6 +28,7 @@ class Installation(unittest.TestCase):
         self.gtk = self.config / "gtk-3.0/Compose"
         self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.config))
         self.env.pop("XCOMPOSEFILE", None)
+        self.env["GSETTINGS_BACKEND"] = "keyfile"
         self.env["XDG_CURRENT_DESKTOP"] = "KDE"
         tools = tempfile.TemporaryDirectory()
         self.addCleanup(tools.cleanup)
@@ -159,6 +164,56 @@ class Installation(unittest.TestCase):
         self.assertNotIn("eurokb_uk", wrapper)
         self.invoke("--uninstall", "-y")
         self.assertEqual(self.files(), {})
+
+    def gnome_sources(self, value=None):
+        import ast
+        self.env["XDG_CURRENT_DESKTOP"] = "ubuntu:GNOME"
+        schema = "org.gnome.desktop.input-sources"
+        if value is not None:
+            subprocess.run(["gsettings", "set", schema, "sources", repr(value)],
+                           env=self.env, check=True)
+        result = subprocess.check_output(["gsettings", "get", schema, "sources"],
+                                         text=True, env=self.env)
+        return ast.literal_eval(result.removeprefix("@a(ss) "))
+
+    @unittest.skipUnless(HAS_GNOME, "requires GNOME settings and PyGObject")
+    def test_gnome_sources(self):
+        original = [("xkb", "gb"), ("ibus", "mozc-jp")]
+        self.gnome_sources(original)
+        install = ("--install", "uk", "us", "pmdci-uk")
+        output = self.invoke(*install, "--dry-run")
+        self.assertIn("GNOME input sources will be updated", output)
+        self.assertEqual(self.gnome_sources(), original)
+        self.assertFalse(self.xkb.exists())
+        self.invoke(*install, "-y")
+        added = [("xkb", k) for k in ("eurokb+uk", "eurokb+us", "pmdci+uk")]
+        self.assertEqual(self.gnome_sources(), original + added)
+        self.assertIn("No changes", self.invoke(*install, "-y"))
+        self.gnome_sources(original + added[1:])
+        self.invoke("--install", "uk", "-y")
+        self.assertEqual(self.gnome_sources(), original + added[1:] + added[:1])
+        self.gnome_sources([("xkb", "eurokb"), added[1], ("xkb", "fr")] + original)
+        self.invoke("--remove", "uk", "-y")
+        self.assertEqual(self.gnome_sources(), [added[1], ("xkb", "fr")] + original)
+        self.invoke("--uninstall", "-y")
+        self.assertEqual(self.gnome_sources(), [("xkb", "fr")] + original)
+
+    @unittest.skipUnless(HAS_GNOME, "requires GNOME settings and PyGObject")
+    def test_gnome_last_keyboard(self):
+        self.gnome_sources([("xkb", "gb")])
+        self.invoke("--install", "uk", "-y")
+        self.gnome_sources([("xkb", "eurokb+uk")])
+        before = self.files()
+        self.assertIn("last keyboard", self.invoke("--uninstall", "-y", success=False))
+        self.assertEqual(self.files(), before)
+
+    @unittest.skipUnless(HAS_GNOME, "requires GNOME settings and PyGObject")
+    def test_gnome_preserves_us_default_when_adding_uk(self):
+        self.gnome_sources([("xkb", "gb")])
+        self.invoke("--install", "us", "-y")
+        self.gnome_sources([("xkb", "eurokb")])
+        self.invoke("--install", "uk", "-y")
+        self.assertEqual(self.gnome_sources(), [("xkb", "eurokb+us"), ("xkb", "eurokb+uk")])
 
     def test_conflicts(self):
         self.compose.symlink_to(self.home / "other")

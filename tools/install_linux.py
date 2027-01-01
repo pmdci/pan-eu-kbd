@@ -346,6 +346,70 @@ def configure_plasma(state, selected, saved, changes):
             saved["plasma"] = {"original": original, "sha256": digest(after)}
 
 
+def plan_gnome(old, selected, install):
+    """Update only the current GNOME session. Keep manual input source choices."""
+    if set(old) == set(selected) and not install:
+        return None
+    if "GNOME" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
+        return None
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        return None
+    schemas = Gio.SettingsSchemaSource.get_default()
+    schema = schemas and schemas.lookup("org.gnome.desktop.input-sources", True)
+    if not schema:
+        return None
+    settings = Gio.Settings.new_full(schema, None, None)
+    if not settings.is_writable("sources"):
+        return None
+    before = settings.get_value("sources")
+    sources = before.unpack()
+    if not sources:
+        # An empty list means GNOME is using an implicit system keyboard.
+        # Avoid replacing it with a custom layout as the only input source.
+        return None
+
+    def source(code):
+        layout = LAYOUTS[code]
+        return ("xkb", f"{layout.family}+{layout.variant}")
+
+    # Resolve an existing family default before adding or removing variants.
+    known = {source(code): code for code in old}
+    for code in old:
+        layout = LAYOUTS[code]
+        known[("xkb", layout.name)] = code
+        known.setdefault(("xkb", layout.family), code)
+    rows = []
+    for row in sources:
+        code = known.get(row)
+        if code is None:
+            rows.append(row)
+        elif code in selected and source(code) not in rows:
+            rows.append(source(code))
+    for code in selected:
+        if code not in old or code in install:
+            entry = source(code)
+            if entry not in rows:
+                rows.append(entry)
+    if not rows:
+        raise ValueError("Add another input source in GNOME Settings before removing the last keyboard.")
+    if rows == sources:
+        return None
+
+    def activate():
+        if settings.get_value("sources") != before:
+            raise ValueError("GNOME input sources changed. Run the installer again.")
+        target = GLib.Variant("a(ss)", rows)
+        if not settings.set_value("sources", target):
+            raise ValueError("Could not update GNOME input sources.")
+        Gio.Settings.sync()
+        if settings.get_value("sources") != target:
+            raise ValueError("GNOME did not save the requested input sources.")
+
+    return activate
+
+
 def plan(state, selected, updates):
     old = state["layouts"]
     if set(selected) == set(old) and not updates and (not old or state.get("grouped")):
@@ -428,7 +492,7 @@ def plan(state, selected, updates):
     return changes
 
 
-def apply(changes):
+def apply(changes, activate=None):
     written = []
     try:
         for path, (before, after, link) in changes.items():
@@ -439,6 +503,8 @@ def apply(changes):
                 raise ValueError(f"File changed: {path}")
             written.append(path)
             write(path, after)
+        if activate:
+            activate()
     except (Exception, KeyboardInterrupt):
         for path in reversed(written):
             before, _, link = changes[path]
@@ -575,6 +641,7 @@ def main():
         selected, updates = result
 
     changes = plan(state, selected, updates)
+    activate = plan_gnome(old, selected, args.install or updates)
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "unknown")
     print(f"\n{TITLE} · Linux · {desktop} · Current user\n")
     if old and selected and not state.get("grouped"):
@@ -584,7 +651,7 @@ def main():
         if not action:
             continue
         print(f"  {action:8} {layout.author} · {layout.menu_title} ({layout.name})")
-    if not changes:
+    if not changes and not activate:
         print("No changes needed.")
         return
     print()
@@ -593,7 +660,9 @@ def main():
         print(f"  {action:8} {path}")
     if PLASMA in changes:
         print("\nPlasma’s keyboard layout list will be updated.")
-    if set(old) - set(selected) and ("KDE" not in desktop.upper() or PLASMA not in changes):
+    if activate:
+        print("\nGNOME input sources will be updated.")
+    if not activate and set(old) - set(selected) and ("KDE" not in desktop.upper() or PLASMA not in changes):
         print("\nRemove these layouts from your desktop keyboard settings before uninstalling them.")
     if args.dry_run:
         print("\nDry run. No files written.")
@@ -605,12 +674,14 @@ def main():
             if terminal.readline().strip().lower() not in ("y", "yes"):
                 print("Cancelled. No changes made.")
                 return
-    apply(changes)
+    apply(changes, activate)
     print("\nDone.")
     for code in selected:
         print(f"  {LAYOUTS[code].title}")
     if PLASMA in changes:
         print("KDE Plasma keyboard settings updated.")
+    if activate:
+        print("GNOME input sources updated.")
     print("You may need to sign out and back in for changes to take effect.")
     if selected:
         print("If a layout is missing, enable it in your desktop’s keyboard settings.")
